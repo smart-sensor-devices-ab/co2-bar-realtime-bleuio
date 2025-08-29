@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>BleuIO + HibouAir — Simple CO2 Bar</title>
+    <style>
+      :root {
+        --val: 0;
+      } /* percent of the 400–2000 ppm display window */
+
+      body {
+        font-family: system-ui, Arial, sans-serif;
+        margin: 24px;
+      }
+      button {
+        padding: 10px 14px;
+        margin-right: 8px;
+        cursor: pointer;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      label {
+        user-select: none;
+      }
+      input[type='number'],
+      input[type='text'] {
+        padding: 4px 6px;
+      }
+
+      .bar-wrap {
+        position: relative;
+        width: 100%;
+        max-width: 760px;
+        height: 56px;
+        border-radius: 12px;
+        overflow: hidden;
+        border: 1px solid #eee;
+        margin-top: 12px;
+        background: linear-gradient(
+          90deg,
+          #3aa0ff 0%,
+          #41d17d 20%,
+          #b5e04a 40%,
+          #ffd54d 60%,
+          #ff8a33 80%,
+          #f44336 100%
+        );
+      }
+      .bar-mask {
+        position: absolute;
+        inset: 0;
+        background: #fff;
+        transform-origin: left center;
+        transform: translateX(calc(var(--val) * 1%));
+        mix-blend-mode: lighten;
+      }
+      .value {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 22px;
+        color: #111;
+        text-shadow: 0 1px 0 rgba(255, 255, 255, 0.6);
+        pointer-events: none;
+      }
+      .warn {
+        display: none;
+        margin-top: 10px;
+        font-weight: 700;
+        color: #f44336;
+        font-size: 20px;
+      }
+      .warn.show {
+        display: block;
+      }
+
+      #log {
+        height: 60vh;
+        overflow: auto;
+        background: #0b0b0b;
+        color: #9f9;
+        padding: 8px;
+        margin-top: 16px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        border-radius: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Ambient-Adaptive CO2 Bar using BleuIO and HibouAir</h2>
+
+    <div class="row" role="group" aria-label="Controls">
+      <button id="btnConnect">Connect BleuIO</button>
+      <button id="btnStart" disabled>Start</button>
+      <button id="btnStop" disabled>Stop</button>
+
+      <label
+        >Board ID:
+        <input id="board" value="220069" style="width: 90px" />
+      </label>
+      <label
+        >High CO2 threshold (ppm):
+        <input id="thresh" type="number" value="1000" style="width: 90px" />
+      </label>
+    </div>
+
+    <div class="bar-wrap" aria-label="CO2 level">
+      <div class="bar-mask" id="mask"></div>
+      <div class="value" id="valLabel">CO2 400 ppm</div>
+    </div>
+    <div id="warn" class="warn">⚠️ High CO2 levels</div>
+
+    <pre id="log" aria-label="Serial Log"></pre>
+
+    <script>
+      // --- State ---
+      let port,
+        writer,
+        running = false,
+        timer = null;
+
+      // --- Elements ---
+      const logEl = document.getElementById('log');
+      const btnConnect = document.getElementById('btnConnect');
+      const btnStart = document.getElementById('btnStart');
+      const btnStop = document.getElementById('btnStop');
+      const valLabel = document.getElementById('valLabel');
+      const warnEl = document.getElementById('warn');
+      const threshEl = document.getElementById('thresh');
+      const boardEl = document.getElementById('board');
+
+      // --- Helpers ---
+      function log(s) {
+        logEl.textContent += s + '\n';
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+
+      // UI update for CO2 ppm — display window 400..2000 ppm → 0..100% fill
+      function setUI(ppm, thresholdPpm) {
+        const ppmClampedForBar = clamp(ppm, 400, 2000);
+        const pct = Math.round(((ppmClampedForBar - 400) / 1600) * 100);
+        document.documentElement.style.setProperty('--val', pct);
+        valLabel.textContent = `CO2 ${ppm} ppm`;
+        if (ppm >= thresholdPpm) warnEl.classList.add('show');
+        else warnEl.classList.remove('show');
+      }
+
+      // Parse hex string → Uint8Array
+      function hexToBytes(hex) {
+        hex = (hex || '').replace(/[^0-9A-F]/gi, '');
+        if (hex.length % 2) hex = hex.slice(0, -1);
+        const arr = new Uint8Array(hex.length / 2);
+        for (let i = 0; i < arr.length; i++)
+          arr[i] = parseInt(hex.substr(i * 2, 2), 16);
+        return arr;
+      }
+
+      function decodeCo2FromAdv(hex) {
+        const b = hexToBytes(hex);
+        for (let i = 0; i <= b.length - 5; i++) {
+          if (b[i] === 0x5b && b[i + 1] === 0x07 && b[i + 2] === 0x05) {
+            const co2Index = i + 23; // position of CO2 MSB
+            if (co2Index + 1 < b.length) {
+              const msb = b[co2Index],
+                lsb = b[co2Index + 1];
+              const ppm = (msb << 8) | lsb; // big-endian
+              return clamp(ppm, 0, 10000); // sanity clamp
+            }
+          }
+        }
+        return null;
+      }
+
+      // --- Serial ---
+      async function connectPort() {
+        try {
+          port = await navigator.serial.requestPort();
+          await port.open({ baudRate: 115200 });
+          writer = port.writable.getWriter();
+          await send('AT'); // wake
+          btnStart.disabled = false;
+          log('Connected. BleuIO ready.');
+        } catch (e) {
+          alert('Serial open failed: ' + e);
+        }
+      }
+
+      // Write a command with spacing so commands don’t glue together
+      async function send(cmd) {
+        const enc = new TextEncoder();
+        try {
+          await writer.write(enc.encode('\r\n'));
+          await sleep(10);
+          await writer.write(
+            enc.encode(cmd.endsWith('\r\n') ? cmd : cmd + '\r\n')
+          );
+          log('>> ' + cmd.trim());
+          await sleep(30);
+        } catch (e) {
+          log('WRITE ERROR: ' + e);
+        }
+      }
+
+      // Read serial for a period; stop on "SCAN COMPLETE" or timeout
+      async function readFor(ms) {
+        const reader = port.readable.getReader();
+        const td = new TextDecoder();
+        let buf = '',
+          doneEarly = false;
+
+        const killer = setTimeout(async () => {
+          try {
+            await reader.cancel();
+          } catch {}
+        }, ms);
+
+        try {
+          while (running) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+
+            buf += td.decode(value);
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop();
+
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              log(line);
+
+              if (line.includes('SCAN COMPLETE')) {
+                doneEarly = true;
+                break;
+              }
+
+              // take the longest hex chunk on the line
+              const matches = line.match(/[0-9A-F]{16,}/gi);
+              const hex = matches
+                ? matches.sort((a, b) => b.length - a.length)[0]
+                : null;
+              if (hex) {
+                const ppm = decodeCo2FromAdv(hex.toUpperCase());
+                if (ppm !== null) setUI(ppm, Number(threshEl.value || 1000));
+              }
+            }
+            if (doneEarly) break;
+          }
+        } catch (e) {
+          // expected on cancel
+        } finally {
+          clearTimeout(killer);
+          reader.releaseLock();
+        }
+      }
+
+      async function startLoop() {
+        if (!port || !writer) return;
+
+        running = true;
+        btnStart.disabled = true;
+        btnStop.disabled = false;
+
+        await send('AT+CENTRAL'); // set once
+
+        const scanSec = 3; // scan duration
+        const periodMs = 10000; // cycle time
+
+        const cycle = async () => {
+          if (!running) return;
+
+          const id = (boardEl.value || '220069').trim();
+          const t0 = performance.now();
+
+          try {
+            await send(`AT+FINDSCANDATA=${id}=${scanSec}`);
+            log('SCANNING...');
+            await readFor(scanSec * 1000 + 500);
+          } catch (e) {
+            log('LOOP ERROR: ' + e);
+          } finally {
+            log('SCAN COMPLETE');
+            if (running) {
+              const elapsed = performance.now() - t0;
+              const wait = Math.max(0, periodMs - elapsed);
+              timer = setTimeout(cycle, wait);
+            }
+          }
+        };
+
+        cycle();
+      }
+
+      function stopLoop() {
+        running = false;
+        btnStart.disabled = false;
+        btnStop.disabled = true;
+        if (timer) clearTimeout(timer);
+      }
+
+      // --- Wire up ---
+      btnConnect.addEventListener('click', connectPort);
+      btnStart.addEventListener('click', startLoop);
+      btnStop.addEventListener('click', stopLoop);
+
+      // init: show floor of the display window (400 ppm)
+      setUI(400, Number(threshEl.value || 1000));
+    </script>
+  </body>
+</html>
